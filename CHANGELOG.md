@@ -9,6 +9,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [2.0.0] - 2026-07-22
 
+[Release commit `0f6a17a`](https://github.com/Al3x18/f1-race-room-backend/commit/0f6a17a)
+
 ### Added
 
 - Added typed telemetry-domain errors for unavailable sessions and drivers,
@@ -31,6 +33,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   failures return `500`.
 - Moved telemetry error response strings and status mappings out of route
   handlers into a centralized API error catalog.
+- Client input errors return `400` for missing required telemetry parameters
+  and `422` for FastAPI query type validation, such as a non-integer `year`.
+  Authentication failures continue to return `401`.
 
 ### Fixed
 
@@ -40,6 +45,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   exposed in API responses.
 
 ## [1.2.1] - 2026-07-22
+
+[Telemetry refactor `86dac7b`](https://github.com/Al3x18/f1-race-room-backend/commit/86dac7b)
+and [delta fixes `3ac0bb5`](https://github.com/Al3x18/f1-race-room-backend/commit/3ac0bb5)
 
 ### Changed
 
@@ -72,6 +80,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   direct `pytest` command can collect application modules.
 
 ## [1.2.0] - 2026-07-22
+
+[Release commit `0f7e1c2`](https://github.com/Al3x18/f1-race-room-backend/commit/0f7e1c2)
 
 ### Changed
 
@@ -112,6 +122,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   telemetry generation concurrency.
 - Added a container entrypoint that prepares mounted storage, drops privileges,
   and starts one Uvicorn worker.
+- Configured Railway to use `/health` as its deployment health check. The
+  entrypoint requires a private API key of at least 32 characters on Railway.
 - Added configuration, cache, catalog, and entrypoint tests.
 
 ### Changed
