@@ -12,6 +12,9 @@ venv/
 .env.*
 !.env.example
 
+# Local agent instructions
+/AGENTS.md
+
 # Private credentials and certificates
 *.key
 *.pem
