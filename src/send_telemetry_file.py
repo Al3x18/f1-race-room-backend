@@ -14,13 +14,13 @@ from src.telemetry.errors import TelemetryArtifactError
 
 class SendTelemetryFile:
     @staticmethod
-    def send_file_from_path(file_path: str) -> FileResponse:
+    def send_file_from_path(file_path: str, filename: str | None = None) -> FileResponse:
         if not os.path.exists(file_path):
             raise TelemetryArtifactError(f"File not found: {file_path}")
 
         return FileResponse(
             path=file_path,
-            filename=os.path.basename(file_path),
+            filename=filename or os.path.basename(file_path),
             media_type="application/pdf",
         )
 

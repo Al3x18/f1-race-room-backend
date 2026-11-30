@@ -162,8 +162,10 @@ and consistently using `detail` instead of the earlier `error` field.
 
 ## Persistent PDF cache
 
-PDF names are deterministic. A repeated request for the same parameters is
-served directly from disk and does not invoke FastF1.
+PDF download names are deterministic. A repeated request for the same
+parameters and report layout is served directly from disk. The cache keys
+include a layout revision so the first request after a redesign generates the
+updated PDF and keeps the same download name.
 
 - Single: `ver_australian_grand_prix_race_2026.pdf`
 - Comparison: `ver_vs_lec_australian_grand_prix_race_2026.pdf`

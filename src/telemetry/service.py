@@ -36,7 +36,7 @@ from src.telemetry.processing import (
     format_metric,
     prepare_telemetry,
 )
-from src.telemetry.reports import TelemetryReportBuilder, close_all_figures
+from src.telemetry.reports import TelemetryReportBuilder
 
 
 class Telemetry:
@@ -93,7 +93,7 @@ class Telemetry:
                     laps=True,
                     telemetry=True,
                     weather=False,
-                    messages=False,
+                    messages=True,
                 )
             return loaded_session
         except F1AuthError:
@@ -140,7 +140,6 @@ class Telemetry:
             )
         finally:
             session = None
-            close_all_figures()
             gc.collect()
 
     def get_comparison_telemetry_pdf(
@@ -181,7 +180,6 @@ class Telemetry:
             )
         finally:
             session = None
-            close_all_figures()
             gc.collect()
 
     def build_fastest_lap_plot(
@@ -243,15 +241,3 @@ class Telemetry:
     _downsample_telemetry = staticmethod(downsample_telemetry)
     _downsample_with_delta = staticmethod(downsample_with_delta)
     _calculate_delta = staticmethod(calculate_delta)
-    _extract_corner_markers = staticmethod(
-        TelemetryReportBuilder._extract_corner_markers
-    )
-    _add_corner_axis = staticmethod(TelemetryReportBuilder._add_corner_axis)
-    _select_annotation_ticks = staticmethod(
-        TelemetryReportBuilder._select_annotation_ticks
-    )
-    _annotate_speed_markers = staticmethod(
-        TelemetryReportBuilder._annotate_speed_markers
-    )
-    _style_data_axis = staticmethod(TelemetryReportBuilder._style_data_axis)
-    _draw_stat_card = staticmethod(TelemetryReportBuilder._draw_stat_card)

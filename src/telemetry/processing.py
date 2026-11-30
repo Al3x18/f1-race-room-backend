@@ -8,9 +8,113 @@ handling, filesystem writes, or Matplotlib rendering occurs in this module.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+
+
+@dataclass(frozen=True)
+class LapTrace:
+    samples: Any
+    seconds: np.ndarray
+    distance: np.ndarray
+    timing_seconds: np.ndarray
+    checkpoints: np.ndarray
+
+
+def _seconds(value: Any) -> float:
+    return value.total_seconds() if hasattr(value, "total_seconds") else np.nan
+
+
+def lap_trace(lap: Any, telemetry: Any) -> LapTrace:
+    """Map official elapsed times to each lap's native distance samples."""
+    distance = telemetry["Distance"].to_numpy(dtype=float, na_value=np.nan)
+    seconds = telemetry["Time"].dt.total_seconds().to_numpy(dtype=float)
+    finite = np.isfinite(distance) & np.isfinite(seconds)
+    indices = np.flatnonzero(finite)
+    distance = distance[indices]
+    seconds = seconds[indices]
+    if len(indices) < 2:
+        raise ValueError("At least two valid time and distance samples are required")
+
+    # Preserve acquisition order and drop repeated or backwards samples.
+    increasing = np.r_[True, (distance[1:] > np.maximum.accumulate(distance)[:-1])
+                              & (seconds[1:] > np.maximum.accumulate(seconds)[:-1])]
+    distance, seconds = distance[increasing], seconds[increasing]
+    if len(distance) < 2:
+        raise ValueError("Lap time and distance must increase")
+    distance = distance - distance[0]
+
+    lap_time = _seconds(getattr(lap, "LapTime", None))
+    sectors = np.array([_seconds(getattr(lap, f"Sector{i}Time", None)) for i in (1, 2, 3)])
+    timing = seconds[[0, -1]]
+    covers_lap = np.isclose(seconds[0], 0, atol=0.001) and np.isclose(
+        seconds[-1], lap_time, rtol=0, atol=0.001,
+    )
+    if covers_lap:
+        timing = np.array([0.0, lap_time])
+        if np.all(sectors > 0) and np.isclose(sectors.sum(), lap_time, rtol=0, atol=0.003):
+            timing = np.r_[0.0, sectors[:2].cumsum(), lap_time]
+
+    checkpoints = np.interp(timing, seconds, distance)
+    if np.any(np.diff(checkpoints) <= 0):
+        timing, checkpoints = timing[[0, -1]], distance[[0, -1]]
+    return LapTrace(telemetry.iloc[indices[increasing]], seconds, distance, timing, checkpoints)
+
+
+def comparison_checkpoints(first: LapTrace, second: LapTrace) -> np.ndarray:
+    """Average corresponding integrated distances on an order-independent axis."""
+    if len(first.checkpoints) == len(second.checkpoints) == 4:
+        return (first.checkpoints + second.checkpoints) / 2
+    return (first.checkpoints[[0, -1]] + second.checkpoints[[0, -1]]) / 2
+
+
+def aligned_distance(trace: LapTrace, checkpoints: np.ndarray) -> np.ndarray:
+    native = trace.checkpoints if len(checkpoints) == 4 else trace.checkpoints[[0, -1]]
+    return np.interp(trace.distance, native, checkpoints)
+
+
+def interpolate_samples(x: np.ndarray, samples: np.ndarray, values: np.ndarray,
+                        seconds: np.ndarray) -> np.ndarray:
+    """Interpolate within data coverage and leave dropouts as gaps."""
+    result = np.interp(x, samples, values, left=np.nan, right=np.nan)
+    right = np.searchsorted(samples, x).clip(1, len(samples) - 1)
+    missing = np.isin(right - 1, dropout_intervals(seconds))
+    result[missing & (x > samples[right - 1]) & (x < samples[right])] = np.nan
+    return result
+
+
+def dropout_intervals(seconds: np.ndarray) -> np.ndarray:
+    intervals = np.diff(seconds)
+    return np.flatnonzero(intervals > max(1.0, 4 * np.median(intervals)))
+
+
+def checkpoint_delta(first: LapTrace, second: LapTrace,
+                     checkpoints: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compare elapsed time at the same distance, with official split anchors."""
+    axes = [aligned_distance(trace, checkpoints) for trace in (first, second)]
+    breaks = []
+    for trace, axis in zip((first, second), axes):
+        missing = dropout_intervals(trace.seconds)
+        breaks.append((axis[missing] + axis[missing + 1]) / 2)
+    grid = np.unique(np.concatenate([*axes, *breaks, checkpoints]))
+    elapsed = []
+    for trace, axis in zip((first, second), axes):
+        timing = trace.timing_seconds if len(checkpoints) == 4 else trace.timing_seconds[[0, -1]]
+        distances = np.union1d(axis, checkpoints)
+        times = np.interp(distances, axis, trace.seconds)
+        times[np.searchsorted(distances, checkpoints)] = timing
+        values = np.interp(grid, distances, times)
+        coverage = interpolate_samples(grid, axis, trace.seconds, trace.seconds)
+        values[np.isnan(coverage)] = np.nan
+        values[np.searchsorted(grid, checkpoints)] = timing
+        elapsed.append(values)
+    delta = elapsed[0] - elapsed[1]
+    if len(checkpoints) == 2:
+        # With only endpoint alignment, compare elapsed time since each first sample.
+        delta -= delta[0]
+    return grid, delta
 
 
 def format_lap_time(lap_time: Any) -> str:
@@ -115,12 +219,8 @@ def calculate_delta(
     provide reliable checkpoints rather than a continuous curve, so they
     cannot directly replace the delta plot produced by this endpoint.
 
-    FUTURE ACCURACY CHECK: validation with real Belgian GP 2026 race data
-    produced an exact finish-line gap but deviations of up to about 0.15 s at
-    intermediate sector checkpoints. This is acceptable for the current
-    comparison plot and preserves the deprecated helper's behavior. If the
-    endpoint is later used for analytical timing, consider anchoring the
-    interpolated curve to the official cumulative S1, S2 and lap-time gaps.
+    This compatibility helper aligns whole laps. The PDF renderer uses
+    checkpoint_delta to anchor the gap to the official intermediate splits.
 
     Lap A is the reference and lap B is interpolated on lap A's distance axis.
     The sign is expressed from the first selected driver's point of view:
