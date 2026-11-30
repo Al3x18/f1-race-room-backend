@@ -164,26 +164,24 @@ side effects of every Python module under `src`.
   invalid/backtracking samples, normalizes the compared integrated lap distance,
   interpolates comparison time on the reference distance axis, and preserves
   the previous sign semantics.
-- The continuous delta remains an approximation. Real Belgian GP 2026 checks
-  produced an exact finish gap but intermediate sector deviations up to about
-  `0.15 s`; the function returns `None` delta on unusable input rather than
-  preventing the rest of the report.
+- The PDF comparison uses `lap_trace()` and `checkpoint_delta()` to align both
+  drivers at the start, sector boundaries, and finish. The plotted gap matches
+  official cumulative splits at those points. Distances and gap values between
+  them remain estimates, and gaps in telemetry coverage break the chart lines.
 - Performs no HTTP, FastF1 session loading, filesystem writing, or plotting.
 
 #### `src/telemetry/reports.py`
 
-- Configures Matplotlib's non-interactive `Agg` backend and contains
-  `TelemetryReportBuilder`.
-- Shares plot styling, KPI cards, corner lookup, secondary corner axes, speed
-  annotations, output-path preparation, and sampling logic between report
-  types.
-- `build_fastest_lap_plot()` renders speed, throttle, brake, lap/sector timing,
-  tyre metadata, and summary metrics for one driver.
-- `build_comparison_plot()` renders speed, continuous delta, throttle, brake,
-  and summary cards for two drivers.
+- `TelemetryReportBuilder` builds each vector PDF with Matplotlib using an
+  independent figure. Both reports share the sector strip, speed annotations,
+  optional numbered corner markers, and throttle, gear, and brake charts.
+- `build_comparison_plot()` overlays the two drivers on a shared distance
+  axis and adds a gap chart. The summary shows the signed difference between
+  the official lap times. `Brake` shows applied or released as provided by
+  FastF1. The corner positions are estimated by projecting circuit markers
+  onto the position samples of the plotted laps.
 - Writes a PDF to the explicit staging path supplied by the cache, or to
-  `./telemetry_files` when invoked directly, and closes each figure in a
-  `finally` block.
+  `./telemetry_files` when invoked directly.
 - Does not load FastF1 sessions or manage the persistent PDF cache.
 
 #### `src/telemetry/cache.py`
@@ -191,6 +189,9 @@ side effects of every Python module under `src`.
 - Defines `TelemetryPdfCache`, the persistent completed-report cache, and
   `TelemetryCacheError`.
 - Produces sanitized deterministic filenames for single and comparison reports.
+- Report routes prefix internal cache keys with the layout revision and keep
+  the regular download names. Previous revisions remain eligible for LRU
+  eviction.
 - Validates cache paths and the `%PDF-` header, removes invalid files and
   orphaned `.part` files, and touches hits for LRU ordering.
 - Creates generation paths under the system temporary staging directory, then
@@ -260,7 +261,7 @@ Returns local service information only:
 {
   "status": "ok",
   "service": "telemetry",
-  "version": "2.1.0"
+  "version": "2.2.0"
 }
 ```
 

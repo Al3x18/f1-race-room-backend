@@ -28,17 +28,19 @@ logger = logging.getLogger(__name__)
 
 telemetry_router = APIRouter()
 catalog_router = APIRouter(prefix="/legacy/catalog")
+_PDF_LAYOUT_REVISIONS = {"single": "layout3", "comparison": "layout4"}
 
 
 async def _serve_cached_pdf(
     request: Request,
-    cache_filename: str,
+    download_filename: str,
     report_kind: str,
     generator: Callable[[str], str],
 ) -> Any:
     """Return a cached report or generate and atomically publish it."""
     cache_manager = request.app.state.telemetry_pdf_cache
     send_manager = SendTelemetryFile()
+    cache_filename = f"{_PDF_LAYOUT_REVISIONS[report_kind]}_{download_filename}"
 
     cached_file_path = cache_manager.get_cached_path(cache_filename)
     if cached_file_path:
@@ -47,7 +49,7 @@ async def _serve_cached_pdf(
             report_kind,
             cache_filename,
         )
-        return send_manager.send_file_from_path(file_path=cached_file_path)
+        return send_manager.send_file_from_path(cached_file_path, filename=download_filename)
 
     cache_lock = request.app.state.telemetry_cache_locks.setdefault(
         cache_filename,
@@ -61,7 +63,7 @@ async def _serve_cached_pdf(
                 report_kind,
                 cache_filename,
             )
-            return send_manager.send_file_from_path(file_path=cached_file_path)
+            return send_manager.send_file_from_path(cached_file_path, filename=download_filename)
 
         async with request.app.state.telemetry_semaphore:
             output_path = cache_manager.prepare_output_path(cache_filename)
@@ -88,7 +90,7 @@ async def _serve_cached_pdf(
                 file_path,
             )
 
-    return send_manager.send_file_from_path(file_path=file_path)
+    return send_manager.send_file_from_path(file_path, filename=download_filename)
 
 
 def _telemetry_for_request(

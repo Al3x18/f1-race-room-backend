@@ -1,664 +1,471 @@
-"""Render single-driver and comparison telemetry reports with Matplotlib.
-
-``TelemetryReportBuilder`` owns the shared visual language, annotations, plot
-layouts, and PDF output for both report types. It consumes already-loaded data
-and delegates numerical transformations to ``telemetry.processing``.
-"""
+"""Render the single-driver and comparison reports as vector PDFs."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
-import matplotlib
 import numpy as np
-
-matplotlib.use("Agg")
-
-import matplotlib.pyplot as plt
+from fastf1.exceptions import DataNotLoadedError
+from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
+from matplotlib.offsetbox import AnnotationBbox, HPacker, TextArea
+from matplotlib.patches import FancyBboxPatch
+from matplotlib.ticker import MaxNLocator, MultipleLocator, StrMethodFormatter
+from matplotlib.transforms import Bbox
 
 from src.telemetry.processing import (
-    calculate_delta,
-    downsample_telemetry,
-    downsample_with_delta,
+    aligned_distance,
+    checkpoint_delta,
+    comparison_checkpoints,
+    dropout_intervals,
     format_lap_time,
-    format_metric,
-    prepare_telemetry,
+    interpolate_samples,
+    lap_trace,
 )
 
+BACKGROUND = "#0f1420"
+PANEL = "#171f2d"
+ALT_PANEL = "#1b2637"
+GRID = "#394859"
+TEXT = "#f4f7fb"
+MUTED = "#afbed1"
+COLORS = ("#69e8d0", "#ffbf79")
+LINESTYLES = ("-", (0, (5, 2)))
 
-def close_all_figures() -> None:
-    plt.close("all")
+
+def _plot_line(axis, x, y, **kwargs):
+    line, = axis.plot(x, y, **kwargs)
+    line.get_path().should_simplify = False
+    return line
+
+
+def _plot_samples(x, values, max_points, discrete=False):
+    """Retain extrema in continuous channels and every discrete transition."""
+    if discrete:
+        changes = np.flatnonzero(values[:-1] != values[1:])
+        indices = np.unique(np.r_[0, changes + 1, len(x) - 1])
+        return x[indices], values[indices]
+    if max_points < 2 or len(x) <= max_points:
+        return x, values
+
+    indices = [0, len(x) - 1]
+    missing = np.isnan(values)
+    boundaries = np.flatnonzero(missing[:-1] != missing[1:])
+    indices.extend(boundaries)
+    indices.extend(boundaries + 1)
+    for bucket in np.array_split(np.arange(len(x)), max_points // 2):
+        valid = bucket[~missing[bucket]]
+        if valid.size:
+            indices.extend([valid[np.argmin(values[valid])], valid[np.argmax(values[valid])]])
+    indices = np.unique(indices)
+    return x[indices], values[indices]
+
+
+def _speed_extrema(distance, speed):
+    """Select prominent native-sample peaks and troughs spaced for labelling."""
+    candidates = []
+    for direction in (1, -1):
+        signed = direction * speed
+        left = np.searchsorted(distance, distance - 85)
+        right = np.searchsorted(distance, distance + 85, side="right")
+        wide_left = np.searchsorted(distance, distance - 420)
+        wide_right = np.searchsorted(distance, distance + 420, side="right")
+        for i in np.flatnonzero(np.isfinite(speed)):
+            if signed[i] < np.nanmax(signed[left[i]:right[i]]):
+                continue
+            before = signed[wide_left[i]:i]
+            after = signed[i + 1:wide_right[i]]
+            before, after = before[np.isfinite(before)], after[np.isfinite(after)]
+            if not len(before) or not len(after):
+                continue
+            prominence = signed[i] - max(before.min(), after.min())
+            if prominence >= 7:
+                candidates.append((prominence, i, direction))
+
+    return [
+        (np.inf, int(np.nanargmax(speed)), 1),
+        (np.inf, int(np.nanargmin(speed)), -1),
+        *candidates,
+    ]
+
+
+def _speed_label_slot(axis, point, direction, width, occupied):
+    """Find room for a label in page points while leaving the data marker fixed."""
+    scale = 72 / axis.figure.dpi
+    plot = Bbox.from_extents(*(axis.bbox.extents * scale)).padded(-3)
+    x, y = axis.transData.transform(point) * scale
+    half_width, half_height = width / 2, 7
+    for rise in (14, 29, 44):
+        for shift in (0, -16, 16):
+            cx = np.clip(x + shift, plot.x0 + half_width, plot.x1 - half_width)
+            cy = y + rise * direction
+            box = Bbox.from_bounds(cx - half_width, cy - half_height, width, 2 * half_height)
+            if (plot.contains(box.x0, box.y0) and plot.contains(box.x1, box.y1)
+                    and not any(box.padded(2).overlaps(used) for used in occupied)):
+                occupied.append(box)
+                return cx - x, cy - y
+    return None
+
+
+def _project_corners(session, laps, traces, checkpoints):
+    """Project annotated corner positions onto the selected laps' distance axis."""
+    try:
+        circuit = session.get_circuit_info()
+        corners = circuit.corners
+        if corners.empty or not {"X", "Y", "Number"} <= set(corners):
+            return []
+    except Exception:
+        return []  # Circuit metadata or GPS can be unavailable for some sessions.
+
+    projections = {index: [] for index in range(len(corners))}
+    for lap, trace in zip(laps, traces):
+        try:
+            pos = lap.get_pos_data()
+            seconds = (pos["SessionTime"] - lap.LapStartTime).dt.total_seconds().to_numpy()
+            xy = pos[["X", "Y"]].to_numpy(dtype=float)
+        except (AttributeError, DataNotLoadedError, KeyError, ValueError):
+            continue
+        locations = interpolate_samples(
+            seconds, trace.seconds, aligned_distance(trace, checkpoints), trace.seconds,
+        )
+        start = xy[:-1]
+        vectors = xy[1:] - start
+        lengths = np.einsum("ij,ij->i", vectors, vectors)
+        valid = (
+            (lengths > 0) & np.isfinite(lengths)
+            & np.isfinite(locations[:-1]) & np.isfinite(locations[1:])
+            & (np.diff(seconds) > 0) & (np.diff(seconds) <= 1.0)
+        )
+        if not valid.any():
+            continue
+        start, vectors, lengths = start[valid], vectors[valid], lengths[valid]
+        start_m, end_m = locations[:-1][valid], locations[1:][valid]
+        for i, corner in enumerate(corners[["X", "Y"]].to_numpy(dtype=float)):
+            fractions = (np.einsum("ij,ij->i", corner - start, vectors) / lengths).clip(0, 1)
+            offsets = corner - (start + vectors * fractions[:, None])
+            error = np.einsum("ij,ij->i", offsets, offsets)
+            if np.isfinite(error).any():
+                closest = np.nanargmin(error)
+                if error[closest] <= 1_000**2:  # FastF1 X/Y are expressed in tenths of a metre.
+                    projections[i].append(start_m[closest] + fractions[closest]
+                                          * (end_m[closest] - start_m[closest]))
+    markers = []
+    for i, (_, corner) in enumerate(corners.iterrows()):
+        number = corner["Number"]
+        if projections[i] and np.isfinite(number):
+            letter = corner.get("Letter")
+            suffix = letter.strip() if isinstance(letter, str) else ""
+            markers.append((float(np.mean(projections[i])), f"T{int(number)}{suffix}"))
+    return sorted(markers)
 
 
 class TelemetryReportBuilder:
-    """Render telemetry data that has already been loaded from FastF1."""
+    """Draw native telemetry samples on a common lap-distance axis."""
 
-    def __init__(
-        self,
-        year: int,
-        track_name: str,
-        session: str,
-        driver_name: str,
-        max_plot_points: int,
-    ) -> None:
+    def __init__(self, year: int, track_name: str, session: str, driver_name: str,
+                 max_plot_points: int) -> None:
         self.year = year
         self.track_name = track_name
         self.session = session
         self.driver_name = driver_name
         self.max_plot_points = max_plot_points
 
-    @staticmethod
-    def _extract_corner_markers(session: Any, telemetry: Any, distance: Any):
-        corner_ticks = []
-        corner_labels = []
-        try:
-            circuit = session.get_circuit_info()
-            corners = getattr(circuit, "corners", None)
-            if corners is None or corners.empty:
-                return [], []
+    def build_fastest_lap_plot(self, session, telemetry, fastest_lap,
+                               output_path: str | None = None) -> str:
+        filename = f"{self.driver_name}_{self.session}_{self.track_name}_{self.year}.pdf"
+        return self._build(session, [self.driver_name], [fastest_lap], [telemetry],
+                           output_path, filename)
 
-            if "Distance" in corners.columns:
-                for _, corner in corners.iterrows():
-                    number = corner.get("Number")
-                    corner_distance = corner.get("Distance")
-                    if number is None or corner_distance is None:
-                        continue
-                    corner_ticks.append(float(corner_distance))
-                    corner_labels.append(str(int(number)))
-            else:
-                x = telemetry.get("X")
-                y = telemetry.get("Y")
-                if x is None or y is None:
-                    return [], []
-                x_vals = np.asarray(x, dtype=float)
-                y_vals = np.asarray(y, dtype=float)
-                d_vals = np.asarray(distance, dtype=float)
-                finite_mask = np.isfinite(x_vals) & np.isfinite(y_vals) & np.isfinite(d_vals)
-                x_vals = x_vals[finite_mask]
-                y_vals = y_vals[finite_mask]
-                d_vals = d_vals[finite_mask]
-                if len(x_vals) == 0:
-                    return [], []
+    def build_comparison_plot(self, session, driver_a, driver_b, lap_a, lap_b,
+                              telemetry_a, telemetry_b, output_path: str | None = None) -> str:
+        filename = f"{driver_a}_{driver_b}_{self.session}_{self.track_name}_{self.year}_comparison.pdf"
+        return self._build(session, [driver_a, driver_b], [lap_a, lap_b],
+                           [telemetry_a, telemetry_b], output_path, filename)
 
-                for _, corner in corners.iterrows():
-                    cx = corner.get("X")
-                    cy = corner.get("Y")
-                    number = corner.get("Number")
-                    if cx is None or cy is None or number is None:
-                        continue
-                    distances = (x_vals - float(cx)) ** 2 + (y_vals - float(cy)) ** 2
-                    nearest_idx = int(np.argmin(distances))
-                    corner_ticks.append(float(d_vals[nearest_idx]))
-                    corner_labels.append(str(int(number)))
-        except Exception:
-            return [], []
+    def _build(self, session, drivers, laps, telemetry, output_path, filename):
+        traces = [lap_trace(lap, frame) for lap, frame in zip(laps, telemetry)]
+        comparison = len(traces) == 2
+        checkpoints = comparison_checkpoints(*traces) if comparison else traces[0].checkpoints
+        distances = [aligned_distance(trace, checkpoints) for trace in traces]
+        corners = _project_corners(session, laps, traces, checkpoints)
 
-        dedup_ticks = []
-        dedup_labels = []
-        for tick, label in sorted(zip(corner_ticks, corner_labels), key=lambda item: item[0]):
-            if dedup_ticks and abs(tick - dedup_ticks[-1]) < 8:
+        figure = Figure(figsize=(15.5, 11.7 if comparison else 10.1), facecolor=BACKGROUND)
+        names = ["speed", "corners", *(["gap"] if comparison else []), "throttle", "gear", "brake"]
+        heights = [0.70, 4.8, 0.52, *([1.45] if comparison else []), 1.2, 1.2, 1.05]
+        grid = figure.add_gridspec(len(heights), 1, height_ratios=heights,
+                                   left=0.073, right=0.969, top=0.821, bottom=0.084, hspace=0.16)
+        sectors = figure.add_subplot(grid[0])
+        axes = {name: figure.add_subplot(grid[i], sharex=sectors) for i, name in enumerate(names, 1)}
+        sectors.set_xlim(0, checkpoints[-1])
+        self._header(figure, session, drivers, laps, traces)
+        self._sector_strip(sectors, checkpoints, drivers, laps)
+        self._corner_strip(axes["corners"], corners, checkpoints[-1])
+
+        for name, axis in axes.items():
+            if name == "corners":
                 continue
-            dedup_ticks.append(tick)
-            dedup_labels.append(label)
-        return dedup_ticks, dedup_labels
+            self._style_axis(axis, checkpoints)
+            axis.tick_params(labelbottom=name == "brake")
+        axes["brake"].set_xlabel("Aligned lap distance (m)" if comparison else "Lap distance (m)",
+                                 color=MUTED, labelpad=7)
+
+        channels = [
+            ("speed", "Speed", "Speed (km/h)", None, None),
+            ("throttle", "Throttle", "Throttle (%)", (-7, 107), [0, 50, 100]),
+            ("gear", "nGear", "Gear", (-0.3, 8.4), [0, 2, 4, 6, 8]),
+            ("brake", "Brake", "Brake", (-0.18, 1.18), [0, 1]),
+        ]
+        for name, column, label, limits, ticks in channels:
+            self._channel(axes[name], traces, distances, drivers, column, label, limits, ticks)
+        axes["brake"].set_yticklabels(["Off", "On"])
+        self._annotate_speed(axes["speed"], traces, distances, drivers)
+        if comparison:
+            self._gap(axes["gap"], traces, checkpoints)
+
+        alignment = ("Official timing at sector boundaries and the finish. Distance and gap between timing lines are estimated."
+                     if len(checkpoints) == 4 and comparison else
+                     "Distance is estimated from speed. Comparison uses lap endpoints when sector alignment is unavailable."
+                     if comparison else "Distance is estimated from speed. Sector times come from official timing.")
+        details = ["Speed labels in km/h and in driver order", "Brake shows on/off"]
+        if comparison:
+            details.insert(1, f"Gap > 0 means {drivers[0]} is behind")
+        if corners:
+            details.append("Corner positions are approximate")
+        figure.text(0.073, 0.03, alignment, color=MUTED, size=8.5)
+        figure.text(0.073, 0.015, "  /  ".join(details), color=MUTED, size=8.5)
+        path = Path(output_path) if output_path else Path("telemetry_files") / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        figure.savefig(path, format="pdf", facecolor=BACKGROUND,
+                       metadata={"Title": f"{' vs '.join(drivers)} | {self.track_name} {self.year}"})
+        return str(path)
+
+    def _header(self, figure, session, drivers, laps, traces):
+        event_name = getattr(getattr(session, "event", None), "EventName", self.track_name)
+        session_name = getattr(session, "name", self.session)
+        comparison = len(drivers) == 2
+        figure.add_artist(Line2D([0.073, 0.969], [0.945, 0.945], transform=figure.transFigure,
+                                 color=GRID, lw=1))
+        figure.add_artist(Line2D([0.073, 0.135], [0.945, 0.945], transform=figure.transFigure,
+                                 color=COLORS[0], lw=2))
+        figure.text(0.073, 0.961, "F1 RACE ROOM", color=TEXT, size=10, weight="bold")
+        figure.text(0.969, 0.961, f"{self.year}  /  {session_name}", color=MUTED,
+                    size=10, family="monospace", ha="right")
+
+        title = "FASTEST LAP COMPARISON" if comparison else "FASTEST LAP TELEMETRY"
+        figure.text(0.073, 0.914, title, color=COLORS[0], size=10, weight="bold")
+        title_size = min(32, (790 if comparison else 950) / max(len(event_name), 1))
+        figure.text(0.073, 0.862, event_name, color=TEXT, size=title_size, weight="bold")
+
+        card_width = 0.153 if comparison else 0.144
+        gap_width = 0.118 if comparison else 0
+        right = 0.969
+        summary_width = len(drivers) * card_width + gap_width
+        summary_left = right - summary_width
+        figure.add_artist(FancyBboxPatch(
+            (summary_left, 0.848), summary_width, 0.078, transform=figure.transFigure,
+            boxstyle="round,pad=0.005,rounding_size=0.007", facecolor=PANEL,
+            edgecolor=GRID, linewidth=0.8,
+        ))
+
+        if comparison:
+            gap_left = summary_left + card_width
+            gap_right = gap_left + gap_width
+            for divider in (gap_left, gap_right):
+                figure.add_artist(Line2D([divider, divider], [0.856, 0.918],
+                                         transform=figure.transFigure, color=GRID, lw=0.8))
+            gap_center = (gap_left + gap_right) / 2
+            lap_times = [getattr(lap, "LapTime", None) for lap in laps]
+            gap_label = "N/A"
+            if all(format_lap_time(value) != "N/A" for value in lap_times):
+                difference = round((lap_times[0] - lap_times[1]).total_seconds(), 3)
+                gap_label = f"{difference:+.3f} s" if difference else "0.000 s"
+            figure.text(gap_center, 0.908, f"LAP GAP  /  {drivers[0]} - {drivers[1]}",
+                        color=MUTED, size=7.5, weight="bold", ha="center", va="center")
+            figure.text(gap_center, 0.866, gap_label, color=TEXT, size=16, weight="bold",
+                        family="monospace", ha="center")
+
+        for i, (driver, lap, trace) in enumerate(zip(drivers, laps, traces)):
+            left = summary_left + i * (card_width + gap_width)
+            figure.add_artist(Line2D([left + 0.009, left + 0.027], [0.908, 0.908],
+                                     transform=figure.transFigure, color=COLORS[i],
+                                     ls=LINESTYLES[i], lw=1.8))
+            figure.text(left + 0.033, 0.908, driver, color=COLORS[i], size=10,
+                        weight="bold", va="center")
+            speed = self._channel_values(trace, "Speed")
+            if np.isfinite(speed).any():
+                figure.text(left + card_width - 0.008, 0.908, f"{np.nanmax(speed):.0f} km/h",
+                            color=MUTED, size=7.5, ha="right", va="center")
+            figure.text(left + 0.009, 0.866, format_lap_time(getattr(lap, "LapTime", None)),
+                        color=TEXT, size=20, weight="bold", family="monospace")
 
     @staticmethod
-    def _add_corner_axis(axis: Any, corner_ticks: list, corner_labels: list, offset=20):
-        if not corner_ticks:
+    def _sector_strip(axis, checkpoints, drivers, laps):
+        axis.set_axis_off()
+        axis.set_ylim(0, 1)
+        if len(checkpoints) != 4:
+            axis.text(0.5, 0.5, "Sector alignment unavailable", transform=axis.transAxes,
+                      ha="center", va="center", color=MUTED, size=10)
             return
-        corner_axis = axis.secondary_xaxis("bottom")
-        corner_axis.spines["bottom"].set_position(("outward", offset))
-        corner_axis.spines["bottom"].set_color("#2e4358")
-        corner_axis.set_xticks(corner_ticks)
-        corner_axis.set_xticklabels(corner_labels)
-        corner_axis.tick_params(axis="x", colors="#d8e5f6", labelsize=8, pad=1)
-        corner_axis.set_xlabel("Corner #", color="#a9bdd2", labelpad=8)
+        for i, (start, end) in enumerate(zip(checkpoints[:-1], checkpoints[1:]), 1):
+            axis.axvspan(start, end, color=ALT_PANEL if i % 2 else PANEL)
+            middle = (start + end) / 2
+            times = [getattr(lap, f"Sector{i}Time").total_seconds() for lap in laps]
+            heading = f"SECTOR {i}"
+            leader_color = GRID
+            if len(times) == 2:
+                difference = round(times[0] - times[1], 3)
+                if difference:
+                    leader = int(difference > 0)
+                    heading += f"   /   {drivers[leader]} -{abs(difference):.3f}s"
+                    leader_color = COLORS[leader]
+            axis.hlines(0, start, end, color=leader_color, linewidth=1, alpha=0.75)
+            axis.text(middle, 0.70, heading, color=MUTED, ha="center", va="center",
+                      size=9, weight="bold")
+            for j, (driver, elapsed) in enumerate(zip(drivers, times)):
+                fraction = (j + 1) / (len(laps) + 1)
+                axis.text(start + (end - start) * fraction, 0.25, f"{driver}  {elapsed:.3f}s",
+                          color=COLORS[j], ha="center", va="center", size=9, family="monospace")
+        for boundary in checkpoints[1:-1]:
+            axis.axvline(boundary, color=GRID, lw=1.1)
 
     @staticmethod
-    def _select_annotation_ticks(corner_ticks, min_gap=220.0, max_labels=10):
-        selected = []
-        for tick in corner_ticks:
-            if selected and abs(float(tick) - float(selected[-1])) < min_gap:
-                continue
-            selected.append(float(tick))
-            if len(selected) >= max_labels:
-                break
-        return selected
+    def _corner_strip(axis, corners, lap_length):
+        axis.set_axis_off()
+        if not corners:
+            axis.text(0.02, 0.5, "Corner markers unavailable", transform=axis.transAxes,
+                      color=MUTED, va="center", size=8)
+            return
+        ends = [-np.inf, -np.inf, -np.inf]
+        for position, label in corners:
+            lane = next((i for i, end in enumerate(ends) if position >= end), int(np.argmin(ends)))
+            x = max(position, ends[lane])
+            ends[lane] = x + 0.018 * lap_length
+            y = (0.16, 0.45, 0.74)[lane]
+            axis.plot([position, x], [1, y + 0.14], color=GRID, lw=0.65)
+            axis.text(x, y, label, color=MUTED, family="monospace", size=8,
+                      va="center", ha="center")
+        axis.set_ylim(0, 1)
 
     @staticmethod
-    def _annotate_speed_markers(
-        axis,
-        distance,
-        speed,
-        ticks,
-        color,
-        vertical="above",
-        with_unit=False,
-    ):
-        if distance is None or speed is None or not ticks:
-            return
-        d_vals = np.asarray(distance, dtype=float)
-        s_vals = np.asarray(speed, dtype=float)
-        if len(d_vals) == 0 or len(s_vals) == 0:
-            return
-
-        finite_mask = np.isfinite(d_vals) & np.isfinite(s_vals)
-        d_vals = d_vals[finite_mask]
-        s_vals = s_vals[finite_mask]
-        if len(d_vals) == 0:
-            return
-
-        for idx_tick, tick in enumerate(ticks):
-            nearest_idx = int(np.argmin(np.abs(d_vals - tick)))
-            speed_value = float(s_vals[nearest_idx])
-            direction = 1.0 if vertical == "above" else -1.0
-            y_offset = 8.0 + (idx_tick % 2) * 7.0
-            label = f"{int(round(speed_value))}"
-            if with_unit:
-                label = f"{label} km/h"
-            axis.text(
-                float(d_vals[nearest_idx]),
-                speed_value + direction * y_offset,
-                label,
-                color=color,
-                fontsize=6.5,
-                ha="center",
-                va="bottom" if direction > 0 else "top",
-                bbox={
-                    "boxstyle": "round,pad=0.18",
-                    "fc": "#0f1720",
-                    "ec": color,
-                    "lw": 0.7,
-                    "alpha": 0.92,
-                },
-                clip_on=True,
-                zorder=5,
-            )
-
-    @staticmethod
-    def _style_data_axis(axis):
-        axis.set_facecolor("#131d29")
-        axis.tick_params(colors="#b8c6d8")
+    def _style_axis(axis, checkpoints):
+        axis.set_facecolor(PANEL)
+        for i, (start, end) in enumerate(zip(checkpoints[:-1], checkpoints[1:])):
+            if i % 2 == 0:
+                axis.axvspan(start, end, color=ALT_PANEL, zorder=0)
+        for boundary in checkpoints[1:-1]:
+            axis.axvline(boundary, color=MUTED, ls=(0, (3, 4)), lw=0.85, alpha=0.65)
+        axis.xaxis.set_major_locator(MultipleLocator(500))
+        axis.xaxis.set_minor_locator(MultipleLocator(100))
+        axis.xaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
+        axis.yaxis.set_major_locator(MaxNLocator(nbins=5))
+        axis.tick_params(which="both", color=GRID, labelcolor=MUTED, labelsize=9)
+        axis.set_axisbelow(True)
+        axis.grid(which="major", color=GRID, lw=0.58, alpha=0.82)
+        axis.grid(which="minor", axis="x", color=GRID, lw=0.32, alpha=0.53)
         for spine in axis.spines.values():
-            spine.set_color("#31475d")
+            spine.set_color(GRID)
+
+    def _channel(self, axis, traces, distances, drivers, column, label, limits, ticks):
+        axis.set_ylabel(label, color=TEXT, fontsize=10)
+        if limits is not None:
+            axis.set_ylim(*limits)
+        if ticks is not None:
+            axis.set_yticks(ticks)
+        discrete = column in {"nGear", "Brake"}
+        missing = []
+        for i, (trace, distance) in enumerate(zip(traces, distances)):
+            values = self._channel_values(trace, column)
+            if not np.isfinite(values).any():
+                missing.append(drivers[i])
+                continue
+            breaks = dropout_intervals(trace.seconds)
+            with_gaps = np.insert(distance, breaks + 1, (distance[breaks] + distance[breaks + 1]) / 2)
+            values = np.insert(values, breaks + 1, np.nan)
+            x, y = _plot_samples(with_gaps, values, self.max_plot_points, discrete)
+            _plot_line(axis, x, y, color=COLORS[i], ls=LINESTYLES[i],
+                       lw=1.6 if i == 0 else 1.3, drawstyle="steps-post" if discrete else "default")
+        if missing:
+            axis.text(0.985, 0.86, f"Unavailable: {', '.join(missing)}", transform=axis.transAxes,
+                      color=MUTED, size=8, ha="right", va="top")
 
     @staticmethod
-    def _draw_stat_card(axis, label, value, edge_color):
-        axis.axis("off")
-        axis.text(
-            0.03,
-            0.80,
-            label,
-            transform=axis.transAxes,
-            ha="left",
-            va="top",
-            fontsize=9,
-            color="#d8e5f6",
-        )
-        axis.text(
-            0.03,
-            0.18,
-            value,
-            transform=axis.transAxes,
-            ha="left",
-            va="bottom",
-            fontsize=14,
-            fontweight="bold",
-            color="#f8fbff",
-            bbox={
-                "boxstyle": "round,pad=0.42",
-                "fc": "#172435",
-                "ec": edge_color,
-                "lw": 1.1,
-            },
-        )
+    def _channel_values(trace, column):
+        if column in trace.samples:
+            values = trace.samples[column].to_numpy(dtype=float, na_value=np.nan)
+            limits = {"Throttle": (0, 100), "Brake": (0, 1), "nGear": (0, 8)}
+            if column in limits:
+                lo, hi = limits[column]
+                values = np.where((values >= lo) & (values <= hi), values, np.nan)
+            if column in {"Brake", "nGear"}:
+                values = np.where(values == np.floor(values), values, np.nan)
+            return values
+        return np.full(len(trace.seconds), np.nan)
 
-    @staticmethod
-    def _resolve_output_path(output_path: str | None, default_filename: str) -> str:
-        file_path = Path(output_path) if output_path else Path("telemetry_files") / default_filename
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        return str(file_path)
+    def _annotate_speed(self, axis, traces, distances, drivers):
+        speeds = [self._channel_values(trace, "Speed") for trace in traces]
+        finite = np.concatenate(speeds)
+        finite = finite[np.isfinite(finite)]
+        if not len(finite):
+            return
+        axis.set_ylim(finite.min() - 44, finite.max() + 46)
+        axis.yaxis.set_major_locator(MultipleLocator(50))
+        candidates = []
+        for i, (distance, speed) in enumerate(zip(distances, speeds)):
+            if np.isfinite(speed).any():
+                candidates.extend((score, distance[j], speed[j], direction, i)
+                                  for score, j, direction in _speed_extrema(distance, speed))
+        occupied = []
+        chosen = []
+        for _, x, sample, direction, driver in sorted(
+            candidates, key=lambda point: (-point[0], -point[2] * point[3]),
+        ):
+            if any(abs(x - other_x) < 110 and direction == other_sign
+                   for other_x, other_sign in chosen):
+                continue
+            values = [interpolate_samples(np.array([x]), distance, speed, trace.seconds)[0]
+                      for distance, speed, trace in zip(distances, speeds, traces)]
+            values[driver] = sample
+            labels = [f"{value:.0f}" if np.isfinite(value) else "N/A" for value in values]
+            visible = [v for v in values if np.isfinite(v)]
+            y = max(visible) if direction > 0 else min(visible)
+            width = 10 + 5 * sum(map(len, labels)) + (11 if len(drivers) == 2 else 0)
+            offset = _speed_label_slot(axis, (x, y), direction, width, occupied)
+            if offset is None:
+                continue
+            chosen.append((x, direction))
+            anchor_shift = (axis.transData.transform((x, y))[1]
+                            - axis.transData.transform((x, sample))[1]) * 72 / axis.figure.dpi
 
-    def build_fastest_lap_plot(
-        self,
-        session,
-        telemetry,
-        fastest_lap,
-        output_path: str | None = None,
-    ) -> str:
-        figure = None
-        try:
-            telemetry = prepare_telemetry(telemetry)
-            speed = telemetry.get("Speed")
-            throttle = telemetry.get("Throttle")
-            brake = telemetry.get("Brake")
-
-            lap_time_label = format_lap_time(getattr(fastest_lap, "LapTime", None))
-            sector_1 = format_lap_time(getattr(fastest_lap, "Sector1Time", None))
-            sector_2 = format_lap_time(getattr(fastest_lap, "Sector2Time", None))
-            sector_3 = format_lap_time(getattr(fastest_lap, "Sector3Time", None))
-
-            top_speed = format_metric(speed, lambda values: values.max(), suffix=" km/h")
-            avg_speed = format_metric(speed, lambda values: values.mean(), suffix=" km/h")
-            full_throttle = format_metric(
-                throttle,
-                lambda values: (values >= 98).mean() * 100.0,
-                suffix="%",
+            parts = []
+            for i, label in enumerate(labels):
+                if i:
+                    parts.append(TextArea("/", textprops={"color": MUTED, "size": 7.5}))
+                parts.append(TextArea(label, textprops={
+                    "color": COLORS[i], "size": 8.2, "family": "monospace", "weight": "bold",
+                }))
+            box = AnnotationBbox(
+                HPacker(children=parts, align="center", pad=0, sep=3), (x, sample),
+                xybox=(offset[0], offset[1] + anchor_shift), boxcoords="offset points",
+                pad=0.25, zorder=5,
+                bboxprops={"boxstyle": "round,pad=0.29", "fc": BACKGROUND,
+                           "ec": GRID, "lw": 0.65},
+                arrowprops={"arrowstyle": "-", "color": MUTED, "lw": 0.55, "alpha": 0.75},
             )
-            brake_usage = format_metric(
-                brake,
-                lambda values: (values > 0).mean() * 100.0,
-                suffix="%",
-            )
+            axis.add_artist(box)
+            axis.scatter([x], [sample], color=COLORS[driver], s=14, zorder=4)
+            if len(chosen) >= 21:
+                break
 
-            telemetry = downsample_telemetry(telemetry, self.max_plot_points)
-            distance = telemetry.get("Distance")
-            speed = telemetry.get("Speed")
-            throttle = telemetry.get("Throttle")
-            brake_pct = telemetry.get("Brake")
-            if brake_pct is not None:
-                brake_pct = brake_pct * 100.0
-
-            figure = plt.figure(figsize=(16, 11), facecolor="#0f1720")
-            grid = figure.add_gridspec(
-                4,
-                1,
-                height_ratios=[0.85, 2.2, 1.45, 1.45],
-                hspace=0.18,
-            )
-
-            ax_header = figure.add_subplot(grid[0, 0])
-            ax_speed = figure.add_subplot(grid[1, 0])
-            ax_throttle = figure.add_subplot(grid[2, 0], sharex=ax_speed)
-            ax_brake = figure.add_subplot(grid[3, 0], sharex=ax_speed)
-
-            for axis in (ax_speed, ax_throttle, ax_brake):
-                self._style_data_axis(axis)
-
-            ax_header.axis("off")
-            title = (
-                f"{self.driver_name} | {self.track_name} {self.year} {self.session} | "
-                f"Fastest Lap {lap_time_label}"
-            )
-            ax_header.text(
-                0.01,
-                0.78,
-                "F1 Telemetry Report",
-                fontsize=21,
-                fontweight="bold",
-                color="#f5f8ff",
-            )
-            ax_header.text(0.01, 0.43, title, fontsize=11.5, color="#b8c6d8")
-
-            metadata_line = (
-                f"Team: {getattr(fastest_lap, 'Team', 'N/A')}   "
-                f"Compound: {getattr(fastest_lap, 'Compound', 'N/A')}   "
-                f"Tyre life: {getattr(fastest_lap, 'TyreLife', 'N/A')} laps   "
-                f"Personal best: "
-                f"{'Yes' if bool(getattr(fastest_lap, 'IsPersonalBest', False)) else 'No'}"
-            )
-            ax_header.text(0.01, 0.14, metadata_line, fontsize=10, color="#9bb0c7")
-
-            kpis = [
-                ("Top Speed", top_speed),
-                ("Avg Speed", avg_speed),
-                ("Full Throttle", full_throttle),
-                ("Brake Usage", brake_usage),
-                ("Sectors", f"S1 {sector_1} | S2 {sector_2} | S3 {sector_3}"),
-            ]
-            x_positions = [0.56, 0.69, 0.82, 0.56, 0.69]
-            y_positions = [0.70, 0.70, 0.70, 0.24, 0.24]
-            for idx, (label, value) in enumerate(kpis):
-                ax_header.text(
-                    x_positions[idx],
-                    y_positions[idx],
-                    f"{label}\n{value}",
-                    ha="left",
-                    va="center",
-                    fontsize=10,
-                    color="#f2f7ff",
-                    bbox={
-                        "boxstyle": "round,pad=0.42",
-                        "fc": "#1c2a3a",
-                        "ec": "#36516b",
-                        "lw": 1.0,
-                    },
-                )
-
-            if speed is not None:
-                ax_speed.plot(distance, speed, color="#4ea8ff", linewidth=2.2, label="Speed")
-            ax_speed.set_title("Speed Profile", color="#eff5ff", fontsize=12, pad=10)
-            ax_speed.set_ylabel("km/h", color="#c8d5e5")
-            ax_speed.grid(color="#203144", alpha=0.5, linewidth=0.7)
-            if speed is not None:
-                ax_speed.legend(loc="upper right", frameon=False, labelcolor="#d8e5f6")
-
-            corner_ticks, corner_labels = self._extract_corner_markers(
-                session,
-                telemetry,
-                distance,
-            )
-
-            if throttle is not None:
-                ax_throttle.plot(
-                    distance,
-                    throttle,
-                    color="#34d399",
-                    linewidth=1.8,
-                    label="Throttle %",
-                )
-            ax_throttle.set_title("Throttle", color="#eff5ff", fontsize=12, pad=8)
-            ax_throttle.set_ylabel("%", color="#c8d5e5")
-            ax_throttle.set_ylim(-2, 104)
-            ax_throttle.grid(color="#203144", alpha=0.5, linewidth=0.7)
-            if throttle is not None:
-                ax_throttle.legend(loc="upper right", frameon=False, labelcolor="#d8e5f6")
-
-            if brake_pct is not None:
-                ax_brake.plot(
-                    distance,
-                    brake_pct,
-                    color="#f97316",
-                    linewidth=1.7,
-                    label="Brake %",
-                )
-            ax_brake.set_title("Brake", color="#eff5ff", fontsize=12, pad=8)
-            ax_brake.set_xlabel("Distance (m)", color="#c8d5e5")
-            ax_brake.set_ylabel("%", color="#c8d5e5")
-            ax_brake.set_ylim(-2, 104)
-            ax_brake.grid(color="#203144", alpha=0.5, linewidth=0.7)
-            if brake_pct is not None:
-                ax_brake.legend(loc="upper right", frameon=False, labelcolor="#d8e5f6")
-
-            if corner_ticks:
-                self._add_corner_axis(ax_speed, corner_ticks, corner_labels, offset=20)
-                self._add_corner_axis(ax_throttle, corner_ticks, corner_labels, offset=20)
-                self._add_corner_axis(ax_brake, corner_ticks, corner_labels, offset=22)
-                self._annotate_speed_markers(
-                    ax_speed,
-                    distance,
-                    speed,
-                    self._select_annotation_ticks(corner_ticks, min_gap=260.0, max_labels=8),
-                    color="#9ed4ff",
-                    vertical="above",
-                    with_unit=True,
-                )
-
-            file_path = self._resolve_output_path(
-                output_path,
-                f"{self.driver_name}_{self.session}_{self.track_name}_{self.year}.pdf",
-            )
-            figure.savefig(file_path, bbox_inches="tight", facecolor=figure.get_facecolor())
-            return file_path
-        finally:
-            if figure is not None:
-                plt.close(figure)
-
-    def build_comparison_plot(
-        self,
-        session,
-        driver_a,
-        driver_b,
-        lap_a,
-        lap_b,
-        telemetry_a,
-        telemetry_b,
-        output_path: str | None = None,
-    ) -> str:
-        figure = None
-        try:
-            telemetry_a = prepare_telemetry(telemetry_a)
-            telemetry_b = prepare_telemetry(telemetry_b)
-            delta_time, telemetry_a, telemetry_b = calculate_delta(
-                lap_a,
-                lap_b,
-                telemetry_a,
-                telemetry_b,
-            )
-            telemetry_a, delta_time = downsample_with_delta(
-                prepare_telemetry(telemetry_a),
-                delta_time,
-                self.max_plot_points,
-            )
-            telemetry_b = downsample_telemetry(
-                prepare_telemetry(telemetry_b),
-                self.max_plot_points,
-            )
-
-            distance_a = telemetry_a.get("Distance")
-            distance_b = telemetry_b.get("Distance")
-            speed_a = telemetry_a.get("Speed")
-            speed_b = telemetry_b.get("Speed")
-            throttle_a = telemetry_a.get("Throttle")
-            throttle_b = telemetry_b.get("Throttle")
-            brake_a = telemetry_a.get("Brake")
-            brake_b = telemetry_b.get("Brake")
-            brake_a_pct = brake_a * 100.0 if brake_a is not None else None
-            brake_b_pct = brake_b * 100.0 if brake_b is not None else None
-
-            lap_time_a = format_lap_time(getattr(lap_a, "LapTime", None))
-            lap_time_b = format_lap_time(getattr(lap_b, "LapTime", None))
-            # Keep the total gap consistent with the delta graph: it is always
-            # shown from the first selected driver's point of view. A positive
-            # value means driver A is slower; a negative value means A is ahead.
-            lap_time_delta = getattr(lap_a, "LapTime", None) - getattr(lap_b, "LapTime", None)
-            delta_total = format_lap_time(lap_time_delta)
-
-            figure = plt.figure(figsize=(16, 14.4), facecolor="#0f1720")
-            grid = figure.add_gridspec(
-                5,
-                1,
-                height_ratios=[2.15, 2.05, 1.2, 1.35, 1.35],
-                hspace=0.22,
-            )
-            header_grid = grid[0, 0].subgridspec(
-                2,
-                4,
-                height_ratios=[1.35, 1.0],
-                hspace=0.52,
-                wspace=0.28,
-            )
-            ax_header = figure.add_subplot(header_grid[0, :])
-            stat_axes = [figure.add_subplot(header_grid[1, index]) for index in range(4)]
-            ax_speed = figure.add_subplot(grid[1, 0])
-            ax_delta = figure.add_subplot(grid[2, 0], sharex=ax_speed)
-            ax_throttle = figure.add_subplot(grid[3, 0], sharex=ax_speed)
-            ax_brake = figure.add_subplot(grid[4, 0], sharex=ax_speed)
-
-            for axis in (ax_speed, ax_delta, ax_throttle, ax_brake):
-                self._style_data_axis(axis)
-
-            color_a = "#38bdf8"
-            color_b = "#f59e0b"
-            ax_header.axis("off")
-            ax_header.text(
-                0.01,
-                0.97,
-                "F1 Telemetry Comparison",
-                fontsize=23,
-                fontweight="bold",
-                color="#f5f8ff",
-                ha="left",
-                va="top",
-            )
-            ax_header.text(
-                0.01,
-                0.42,
-                f"{self.track_name} {self.year} {self.session} | {driver_a} vs {driver_b}",
-                fontsize=12,
-                color="#b8c6d8",
-                ha="left",
-                va="center",
-            )
-            ax_header.text(
-                0.01,
-                0.12,
-                f"{driver_a}: {lap_time_a}    {driver_b}: {lap_time_b}    gap: {delta_total}",
-                fontsize=10.5,
-                color="#9bb0c7",
-                ha="left",
-                va="center",
-            )
-
-            stat_cards = (
-                (f"{driver_a} top speed", format_metric(speed_a, lambda s: s.max(), suffix=" km/h"), color_a),
-                (f"{driver_b} top speed", format_metric(speed_b, lambda s: s.max(), suffix=" km/h"), color_b),
-                (f"{driver_a} avg speed", format_metric(speed_a, lambda s: s.mean(), suffix=" km/h"), color_a),
-                (f"{driver_b} avg speed", format_metric(speed_b, lambda s: s.mean(), suffix=" km/h"), color_b),
-            )
-            for axis, (label, value, color) in zip(stat_axes, stat_cards):
-                self._draw_stat_card(axis, label, value, color)
-
-            if speed_a is not None:
-                ax_speed.plot(
-                    distance_a,
-                    speed_a,
-                    color=color_a,
-                    linewidth=2.0,
-                    label=f"{driver_a} speed",
-                )
-            if speed_b is not None:
-                ax_speed.plot(
-                    distance_b,
-                    speed_b,
-                    color=color_b,
-                    linewidth=2.0,
-                    label=f"{driver_b} speed",
-                )
-            ax_speed.set_title("Speed Overlay", color="#eff5ff", fontsize=12, pad=14)
-            ax_speed.set_ylabel("km/h", color="#c8d5e5")
-            ax_speed.grid(color="#203144", alpha=0.5, linewidth=0.7)
-            ax_speed.legend(loc="upper right", frameon=False, labelcolor="#d8e5f6")
-
-            if delta_time is not None and len(delta_time) == len(distance_a):
-                ax_delta.axhline(
-                    0.0,
-                    color="#9bb0c7",
-                    linewidth=0.9,
-                    alpha=0.6,
-                    linestyle="--",
-                )
-                ax_delta.plot(distance_a, delta_time, color="#f8fafc", linewidth=1.5)
-                positive = np.where(delta_time >= 0.0, delta_time, np.nan)
-                negative = np.where(delta_time < 0.0, delta_time, np.nan)
-                ax_delta.fill_between(distance_a, 0.0, positive, color=color_b, alpha=0.18)
-                ax_delta.fill_between(distance_a, 0.0, negative, color=color_a, alpha=0.18)
-                ax_delta.text(
-                    0.01,
-                    0.90,
-                    f"+ = {driver_a} slower vs {driver_b}",
-                    transform=ax_delta.transAxes,
-                    color=color_b,
-                    fontsize=8,
-                )
-                ax_delta.text(
-                    0.01,
-                    0.78,
-                    f"- = {driver_a} ahead of {driver_b}",
-                    transform=ax_delta.transAxes,
-                    color=color_a,
-                    fontsize=8,
-                )
-                ax_delta.grid(color="#203144", alpha=0.5, linewidth=0.7)
-            else:
-                ax_delta.text(
-                    0.5,
-                    0.5,
-                    "Delta time unavailable",
-                    color="#9bb0c7",
-                    fontsize=10,
-                    ha="center",
-                    va="center",
-                )
-            ax_delta.set_title("Delta Time", color="#eff5ff", fontsize=12, pad=14)
-            ax_delta.set_ylabel("sec", color="#c8d5e5")
-
-            if throttle_a is not None:
-                ax_throttle.plot(
-                    distance_a,
-                    throttle_a,
-                    color=color_a,
-                    linewidth=1.8,
-                    label=f"{driver_a} throttle",
-                )
-            if throttle_b is not None:
-                ax_throttle.plot(
-                    distance_b,
-                    throttle_b,
-                    color=color_b,
-                    linewidth=1.8,
-                    label=f"{driver_b} throttle",
-                )
-            ax_throttle.set_title("Throttle Overlay", color="#eff5ff", fontsize=12, pad=14)
-            ax_throttle.set_ylabel("%", color="#c8d5e5")
-            ax_throttle.set_ylim(-2, 104)
-            ax_throttle.grid(color="#203144", alpha=0.5, linewidth=0.7)
-            ax_throttle.legend(loc="upper right", frameon=False, labelcolor="#d8e5f6")
-
-            if brake_a_pct is not None:
-                ax_brake.plot(
-                    distance_a,
-                    brake_a_pct,
-                    color=color_a,
-                    linewidth=1.7,
-                    label=f"{driver_a} brake",
-                )
-            if brake_b_pct is not None:
-                ax_brake.plot(
-                    distance_b,
-                    brake_b_pct,
-                    color=color_b,
-                    linewidth=1.7,
-                    label=f"{driver_b} brake",
-                )
-            ax_brake.set_title("Brake Overlay", color="#eff5ff", fontsize=12, pad=14)
-            ax_brake.set_xlabel("Distance (m)", color="#c8d5e5")
-            ax_brake.set_ylabel("%", color="#c8d5e5")
-            ax_brake.set_ylim(-2, 104)
-            ax_brake.grid(color="#203144", alpha=0.5, linewidth=0.7)
-            ax_brake.legend(loc="upper right", frameon=False, labelcolor="#d8e5f6")
-
-            for axis in (ax_speed, ax_delta, ax_throttle):
-                axis.tick_params(labelbottom=False)
-
-            corner_ticks, _ = self._extract_corner_markers(
-                session,
-                telemetry_a,
-                distance_a,
-            )
-            if corner_ticks:
-                selected_ticks = self._select_annotation_ticks(
-                    corner_ticks,
-                    min_gap=340.0,
-                    max_labels=6,
-                )
-                self._annotate_speed_markers(
-                    ax_speed,
-                    distance_a,
-                    speed_a,
-                    selected_ticks,
-                    color=color_a,
-                    vertical="above",
-                )
-                self._annotate_speed_markers(
-                    ax_speed,
-                    distance_b,
-                    speed_b,
-                    selected_ticks,
-                    color=color_b,
-                    vertical="below",
-                )
-
-            file_path = self._resolve_output_path(
-                output_path,
-                (
-                    f"{driver_a}_{driver_b}_{self.session}_{self.track_name}_"
-                    f"{self.year}_comparison.pdf"
-                ),
-            )
-            figure.savefig(file_path, bbox_inches="tight", facecolor=figure.get_facecolor())
-            return file_path
-        finally:
-            if figure is not None:
-                plt.close(figure)
+    def _gap(self, axis, traces, checkpoints):
+        x, delta = checkpoint_delta(*traces, checkpoints)
+        axis.set_ylabel("Gap (s)", color=TEXT, fontsize=10)
+        axis.axhline(0, color=MUTED, linewidth=0.8, alpha=0.8)
+        # Keep all timing checkpoints on the curve even at low plot budgets.
+        _plot_line(axis, x, delta, color=COLORS[0], lw=1.45)
+        values = delta[np.searchsorted(x, checkpoints)]
+        axis.scatter(checkpoints, values, c=COLORS[0], s=17, zorder=4, clip_on=False)
+        for distance, value in zip(checkpoints[1:], values[1:]):
+            axis.annotate(f"{value:+.3f}", (distance, value), xytext=(-5, 5),
+                          textcoords="offset points", ha="right", color=TEXT, fontsize=8,
+                          bbox={"fc": PANEL, "ec": "none", "alpha": 0.92, "pad": 1})
+        axis.margins(y=0.24)

@@ -41,6 +41,8 @@ def test_single_telemetry_route_generates_then_uses_cache(
 
     monkeypatch.setattr(Telemetry, "get_fl_telemetry", fake_generate)
     app = create_app(settings=AppSettings(allowed_origins=["*"]))
+    filename = app.state.telemetry_pdf_cache.single_filename(2026, "Belgian", "R", "ANT")
+    (tmp_path / filename).write_bytes(b"%PDF-1.4\nold layout\n%%EOF\n")
     url = "/get-telemetry?year=2026&trackName=Belgian&session=R&driverName=ANT"
 
     with TestClient(app) as client:
@@ -49,6 +51,7 @@ def test_single_telemetry_route_generates_then_uses_cache(
 
     assert first.status_code == 200
     assert first.headers["content-type"] == "application/pdf"
+    assert first.headers["content-disposition"] == f'attachment; filename="{filename}"'
     assert first.content == PDF_BYTES
     assert second.status_code == 200
     assert second.content == PDF_BYTES

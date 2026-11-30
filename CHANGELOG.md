@@ -7,6 +7,21 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-11-30
+
+### Changed
+
+- Redesigned both telemetry PDFs with official sector times, numbered corners
+  where position data is available, and separate throttle, gear, and brake
+  charts. Color-coded speed labels highlight peaks and troughs while avoiding
+  overlaps.
+- Combined lap times, top speeds, and the signed official lap gap in one
+  comparison summary.
+- Aligned both drivers to shared sector boundaries and anchored the gap to
+  official split and finish times. Preserved sampled speed extrema and gear
+  and brake transitions when reducing plot density.
+- Versioned cached PDFs by report layout while retaining the download filenames.
+
 ## [2.1.0] - 2026-11-30
 
 ### Added
