@@ -22,6 +22,7 @@ from src.api_errors import (
 )
 from src.send_telemetry_file import SendTelemetryFile
 from src.telemetry import Telemetry, TelemetryArtifactError
+from src.telemetry.errors import TelemetryAuthenticationError
 
 logger = logging.getLogger(__name__)
 
@@ -244,6 +245,8 @@ async def legacy_catalog_drivers(
             "session": session,
             "drivers": drivers,
         }
+    except TelemetryAuthenticationError:
+        raise
     except Exception as exc:
         logger.exception(
             "[legacy-catalog] driver lookup failed year=%s track=%s session=%s",

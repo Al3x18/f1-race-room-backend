@@ -13,6 +13,7 @@ from src.telemetry.errors import (
     DriverTelemetryUnavailableError,
     SessionUnavailableError,
     TelemetryArtifactError,
+    TelemetryAuthenticationError,
     TelemetryError,
     TelemetryGenerationError,
     TelemetryProviderError,
@@ -26,6 +27,7 @@ class ApiErrorCode(StrEnum):
     SESSION_UNAVAILABLE = "SESSION_UNAVAILABLE"
     DRIVER_TELEMETRY_UNAVAILABLE = "DRIVER_TELEMETRY_UNAVAILABLE"
     TELEMETRY_DATA_UNAVAILABLE = "TELEMETRY_DATA_UNAVAILABLE"
+    TELEMETRY_AUTHENTICATION_FAILED = "TELEMETRY_AUTHENTICATION_FAILED"
     TELEMETRY_PROVIDER_UNAVAILABLE = "TELEMETRY_PROVIDER_UNAVAILABLE"
     TELEMETRY_GENERATION_FAILED = "TELEMETRY_GENERATION_FAILED"
     TELEMETRY_FILE_UNAVAILABLE = "TELEMETRY_FILE_UNAVAILABLE"
@@ -66,6 +68,12 @@ _TELEMETRY_ERRORS: dict[type[TelemetryError], ApiErrorDefinition] = {
         code=ApiErrorCode.DRIVER_TELEMETRY_UNAVAILABLE,
         detail="Telemetry is not available for the requested driver.",
         log_level=logging.INFO,
+    ),
+    TelemetryAuthenticationError: ApiErrorDefinition(
+        status_code=502,
+        code=ApiErrorCode.TELEMETRY_AUTHENTICATION_FAILED,
+        detail="The server could not sign in to the Formula 1 timing archive.",
+        log_level=logging.WARNING,
     ),
     TelemetryProviderError: ApiErrorDefinition(
         status_code=502,

@@ -7,6 +7,20 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-11-30
+
+### Added
+
+- Added server-side F1 TV authentication for uncached telemetry reports and
+  driver catalog lookups. FastF1 reuses the token and signs in again when needed.
+- Documented the F1 TV credentials for local development, Docker Compose, and
+  Railway.
+
+### Changed
+
+- Upgraded to FastF1 3.10.0.
+- Failed F1 TV sign-in returns `502 TELEMETRY_AUTHENTICATION_FAILED`.
+
 ## [2.0.0] - 2026-07-22
 
 [Release commit `0f6a17a`](https://github.com/Al3x18/f1-race-room-backend/commit/0f6a17a)

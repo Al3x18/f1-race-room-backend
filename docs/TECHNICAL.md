@@ -122,6 +122,10 @@ side effects of every Python module under `src`.
 - `fastf1_cache_guard()` is the public context manager used by telemetry and
   catalog services. It serializes only FastF1 loading; later PDF rendering can
   still run concurrently.
+- Before loading session data, the report and driver catalog services require
+  `F1_USERNAME` and `F1_PASSWORD` and ask FastF1 to obtain a valid F1 TV token.
+  FastF1 owns token storage and signs in again as needed. Its token lives in
+  its user data directory, outside the temporary download cache.
 - This is separate from `src/telemetry/cache.py`, which stores completed PDFs.
 
 ### Telemetry domain package
@@ -256,7 +260,7 @@ Returns local service information only:
 {
   "status": "ok",
   "service": "telemetry",
-  "version": "2.0.0"
+  "version": "2.1.0"
 }
 ```
 
@@ -332,6 +336,8 @@ Known telemetry failures return JSON with a stable machine-readable code:
 
 Session and driver data that do not exist return `404`, upstream provider
 failures return `502`, and report or file-generation failures return `500`.
+F1 TV sign-in failures return `502` with `TELEMETRY_AUTHENTICATION_FAILED`,
+including on the driver catalog route.
 
 ## Cache and concurrency flow
 

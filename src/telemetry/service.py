@@ -15,14 +15,16 @@ from typing import Any
 import fastf1 as ff1
 from fastf1.exceptions import (
     DataNotLoadedError,
-    InvalidSessionError,
+    F1AuthError,
+    FuzzyMatchError,
     NoLapDataError,
 )
 
-from src.fastf1_cache import fastf1_cache_guard
+from src.fastf1_cache import ensure_fastf1_authentication, fastf1_cache_guard
 from src.telemetry.errors import (
     DriverTelemetryUnavailableError,
     SessionUnavailableError,
+    TelemetryAuthenticationError,
     TelemetryGenerationError,
     TelemetryProviderError,
 )
@@ -81,6 +83,7 @@ class Telemetry:
     def load_session_data(self):
         try:
             with fastf1_cache_guard():
+                ensure_fastf1_authentication()
                 loaded_session = ff1.get_session(
                     self.year,
                     self.track_name,
@@ -93,7 +96,9 @@ class Telemetry:
                     messages=False,
                 )
             return loaded_session
-        except (DataNotLoadedError, InvalidSessionError, NoLapDataError) as exc:
+        except F1AuthError:
+            raise TelemetryAuthenticationError("FastF1 sign-in failed.") from None
+        except (DataNotLoadedError, FuzzyMatchError, NoLapDataError) as exc:
             raise self._session_unavailable_error() from exc
         except Exception as exc:
             raise TelemetryProviderError(

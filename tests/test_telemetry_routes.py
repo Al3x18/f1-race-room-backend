@@ -1,8 +1,10 @@
 from pathlib import Path
 
 import pytest
+from fastf1.exceptions import F1AuthError
 from fastapi.testclient import TestClient
 
+from src import fastf1_cache
 from src.app_settings import AppSettings
 from src.server import create_app
 from src.telemetry import (
@@ -74,6 +76,48 @@ def test_comparison_route_preserves_driver_arguments(monkeypatch, tmp_path):
     assert response.status_code == 200
     assert response.content == PDF_BYTES
     assert received == [("ANT", "HAM")]
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_session_routes_report_f1_tv_sign_in_failure(monkeypatch, tmp_path, configured):
+    _configure_cache(monkeypatch, tmp_path)
+    if configured:
+        monkeypatch.setenv("F1_USERNAME", "f1tv-test@example.invalid")
+        monkeypatch.setenv("F1_PASSWORD", "local-test-password")
+    else:
+        monkeypatch.delenv("F1_USERNAME", raising=False)
+        monkeypatch.delenv("F1_PASSWORD", raising=False)
+
+    def unexpected_session_lookup(*args):
+        pytest.fail("Session lookup must stop when F1 TV sign-in fails")
+
+    login_attempts = []
+
+    def reject_login():
+        login_attempts.append(True)
+        raise F1AuthError("Private upstream sign-in response")
+
+    monkeypatch.setattr(fastf1_cache.ff1, "get_session", unexpected_session_lookup)
+    monkeypatch.setattr(fastf1_cache.ff1, "set_auth_method", lambda method: None)
+    monkeypatch.setattr(fastf1_cache, "get_token", reject_login)
+    app = create_app(settings=AppSettings())
+    query = "?year=2026&trackName=Las%20Vegas&session=R"
+    urls = [
+        f"/get-telemetry{query}&driverName=VER",
+        f"/get-telemetry-compare{query}&driverA=VER&driverB=NOR",
+        f"/legacy/catalog/drivers{query}",
+    ]
+
+    with TestClient(app) as client:
+        for url in urls:
+            response = client.get(url)
+            assert response.status_code == 502
+            assert response.json() == {
+                "code": "TELEMETRY_AUTHENTICATION_FAILED",
+                "detail": "The server could not sign in to the Formula 1 timing archive.",
+            }
+
+    assert len(login_attempts) == (len(urls) if configured else 0)
 
 
 def test_telemetry_routes_keep_missing_parameter_response(monkeypatch, tmp_path):

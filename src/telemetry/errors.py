@@ -17,6 +17,10 @@ class TelemetryProviderError(TelemetryError):
     """The upstream telemetry provider could not load the session."""
 
 
+class TelemetryAuthenticationError(TelemetryProviderError):
+    """The server could not sign in to the Formula 1 timing archive."""
+
+
 class TelemetryGenerationError(TelemetryError):
     """The telemetry report could not be rendered."""
 

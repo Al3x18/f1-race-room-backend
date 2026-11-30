@@ -86,6 +86,26 @@ Authorization: Bearer <API_KEY>
 environments recognized by the container entrypoint, startup is refused unless
 `API_REQUEST_KEY` is a non-placeholder value containing at least 32 characters.
 
+## F1 TV authentication
+
+To generate a PDF from the official timing archive or load the driver catalog,
+configure an account with an active F1 TV Access, Pro, or Premium subscription.
+For local development, set the account email as `F1_USERNAME` and the password
+as `F1_PASSWORD` in `.env`. For Railway, set and seal both variables in the
+backend service's Variables tab, then deploy the changes. Keep credentials out
+of Git and out of client requests.
+
+FastF1 3.10.0 uses these values to sign in when the server needs archived
+session data. It reuses the locally stored token and signs in again when a new
+token is needed. Startup, `/health`, and PDF cache hits work independently of
+the F1 TV login. The client still authenticates with the server's `X-API-Key`.
+
+After configuring the credentials, test an uncached report for the 2026 Las
+Vegas race with `year=2026`, `trackName=Las Vegas`, `session=R`, and
+`driverName=VER`. A successful request returns `200` with a PDF.
+
+[FastF1 authentication documentation](https://github.com/theOehrly/Fast-F1/blob/v3.10.0/docs/api_reference/accounts_auth.rst)
+
 ## Catalog flow
 
 Use the catalog before requesting a PDF:
@@ -133,7 +153,9 @@ and a public English message:
 - `404`: the requested session or driver telemetry is unavailable
 - `422`: FastAPI query type validation failed
 - `500`: report generation, generated-file, or unexpected internal failure
-- `502`: the upstream telemetry provider is unavailable
+- `502`: the upstream telemetry provider is unavailable. Missing F1 TV
+  credentials or a failed sign-in return `TELEMETRY_AUTHENTICATION_FAILED` for
+  the PDF and driver catalog routes.
 
 Version `2.0.0` changes the previous error response contract by adding `code`
 and consistently using `detail` instead of the earlier `error` field.

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 from fastf1.exceptions import (
     DataNotLoadedError,
-    InvalidSessionError,
+    FuzzyMatchError,
     NoLapDataError,
 )
 
@@ -61,7 +61,7 @@ def test_empty_fastf1_laps_are_an_unavailable_session(monkeypatch):
     "fastf1_error",
     [
         DataNotLoadedError("laps"),
-        InvalidSessionError("qualifying"),
+        FuzzyMatchError("qualifying"),
         NoLapDataError("laps"),
     ],
 )
@@ -71,6 +71,7 @@ def test_fastf1_session_errors_are_normalized(monkeypatch, fastf1_error):
     def fail_session_lookup(*args):
         raise fastf1_error
 
+    monkeypatch.setattr(telemetry_service, "ensure_fastf1_authentication", lambda: None)
     monkeypatch.setattr(telemetry_service.ff1, "get_session", fail_session_lookup)
 
     with pytest.raises(SessionUnavailableError) as caught:
@@ -85,6 +86,7 @@ def test_unexpected_session_load_error_is_a_provider_error(monkeypatch):
     def fail_session_lookup(*args):
         raise RuntimeError("provider connection failed")
 
+    monkeypatch.setattr(telemetry_service, "ensure_fastf1_authentication", lambda: None)
     monkeypatch.setattr(telemetry_service.ff1, "get_session", fail_session_lookup)
 
     with pytest.raises(

@@ -14,8 +14,10 @@ from datetime import datetime
 from typing import Any, Dict, List, Tuple
 
 import fastf1 as ff1
+from fastf1.exceptions import F1AuthError
 
-from src.fastf1_cache import fastf1_cache_guard
+from src.fastf1_cache import ensure_fastf1_authentication, fastf1_cache_guard
+from src.telemetry.errors import TelemetryAuthenticationError
 
 
 def _is_missing(value: Any) -> bool:
@@ -144,9 +146,13 @@ class LegacyCatalogService:
         if cached is not None:
             return cached
 
-        with fastf1_cache_guard():
-            loaded = ff1.get_session(year, track_name, session)
-            loaded.load(telemetry=False, weather=False, messages=False)
+        try:
+            with fastf1_cache_guard():
+                ensure_fastf1_authentication()
+                loaded = ff1.get_session(year, track_name, session)
+                loaded.load(telemetry=False, weather=False, messages=False)
+        except F1AuthError:
+            raise TelemetryAuthenticationError("FastF1 sign-in failed.") from None
 
         from_laps = set()
         laps = getattr(loaded, "laps", None)
